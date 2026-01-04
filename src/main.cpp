@@ -22,7 +22,7 @@ Adafruit_Protomatter matrix(
 constexpr int AUDIO_PIN = A1;
 
 constexpr uint16_t SAMPLES = 256;           // power of 2
-constexpr float SAMPLE_RATE = 8000.0f;      // Hz (target)
+constexpr float SAMPLE_RATE = 6000.0f;      // Hz (target)
 constexpr uint32_t SAMPLE_PERIOD_US = (uint32_t)(1000000.0f / SAMPLE_RATE);
 
 double vReal[SAMPLES];
@@ -32,20 +32,23 @@ arduinoFFT FFT(vReal, vImag, SAMPLES, SAMPLE_RATE);
 
 // 32 bars across 64px (2px each), max height 32
 constexpr int BARS = 32;
-constexpr int BIN_START = 1;                 // include more bass
-constexpr int BIN_END = (SAMPLES / 2) - 1;  // 127
+constexpr float FREQ_MIN = 40.0f;           // Hz (low end of display)
+constexpr float FREQ_SPLIT = 250.0f;        // Hz (end of linear bass section)
+constexpr float FREQ_MAX = 3000.0f;         // Hz (high end of display)
+constexpr int BASS_BARS = 12;               // number of bars for bass range
 constexpr float HEIGHT_GAIN = 3.5f;          // overall bar height gain
 constexpr int SILENCE_P2P_ON = 40;           // enter silence below this p2p
 constexpr int SILENCE_P2P_OFF = 70;          // exit silence above this p2p
 constexpr float P2P_FULLSCALE = 500.0f;      // p2p counts considered "loud"
-constexpr float LOG_SKEW = 2.0f;             // >1 favors more low-frequency bars
-constexpr float NOISE_FLOOR = 4.0f;          // FFT magnitude floor to suppress idle noise
+constexpr float NOISE_FLOOR = 1.5f;          // FFT magnitude floor to suppress idle noise
 constexpr float MIN_PEAK = 8.0f;             // AGC lower bound to avoid blow-up
+constexpr bool FLIP_X = true;               // set true if display is mirrored
 
 int barBinStart[BARS];
 int barBinEnd[BARS];
 float barWeight[BARS];
 float barMagSmooth[BARS] = {0.0f};
+float barCenterHz[BARS];
 
 // smoothing state
 float barLevel[BARS] = {0};     // smoothed 0..32
@@ -59,30 +62,46 @@ static inline float clampf(float x, float a, float b) {
 }
 
 static void initBarMapping() {
-  float ratio = powf((float)BIN_END / (float)BIN_START, 1.0f);
-  int prevEnd = BIN_START - 1;
-  for (int b = 0; b < BARS; b++) {
-    float frac1 = (float)(b + 1) / (float)BARS;
-    float skewed = powf(frac1, LOG_SKEW);
-    int edge = (int)roundf((float)BIN_START * powf(ratio, skewed));
-    if (edge < BIN_START) edge = BIN_START;
-    if (edge > BIN_END) edge = BIN_END;
+  float nyquist = SAMPLE_RATE * 0.5f;
+  float fMin = (FREQ_MIN < 1.0f) ? 1.0f : FREQ_MIN;
+  float fSplit = (FREQ_SPLIT < fMin) ? fMin : FREQ_SPLIT;
+  float fMax = (FREQ_MAX > nyquist) ? nyquist : FREQ_MAX;
+  int binMax = (SAMPLES / 2) - 1;
 
-    int b0 = prevEnd + 1;
-    if (b0 < BIN_START) b0 = BIN_START;
-    int b1 = edge;
+  float logStart = log10f(fSplit);
+  float logEnd = log10f(fMax);
+  float logSpan = logEnd - logStart;
+
+  for (int b = 0; b < BARS; b++) {
+    float f0;
+    float f1;
+    if (b < BASS_BARS) {
+      float frac0 = (float)b / (float)BASS_BARS;
+      float frac1 = (float)(b + 1) / (float)BASS_BARS;
+      f0 = fMin + (fSplit - fMin) * frac0;
+      f1 = fMin + (fSplit - fMin) * frac1;
+    } else {
+      int hiBars = BARS - BASS_BARS;
+      float frac0 = (float)(b - BASS_BARS) / (float)hiBars;
+      float frac1 = (float)(b - BASS_BARS + 1) / (float)hiBars;
+      f0 = powf(10.0f, logStart + logSpan * frac0);
+      f1 = powf(10.0f, logStart + logSpan * frac1);
+    }
+
+    int b0 = (int)ceilf(f0 * (float)SAMPLES / SAMPLE_RATE);
+    int b1 = (int)floorf(f1 * (float)SAMPLES / SAMPLE_RATE);
+    if (b0 < 1) b0 = 1;
     if (b1 < b0) b1 = b0;
-    if (b == BARS - 1) b1 = BIN_END;
+    if (b1 > binMax) b1 = binMax;
 
     barBinStart[b] = b0;
     barBinEnd[b] = b1;
-    prevEnd = b1;
 
-    // Bass boost + treble trim to balance energy across the spectrum
-    float t = (float)b / (float)(BARS - 1);   // 0 = bass, 1 = treble
-    float bassBoost = 1.2f + 1.8f * (1.0f - t) * (1.0f - t);
-    float trebleTrim = 1.0f - 0.4f * t;
-    barWeight[b] = bassBoost * trebleTrim;
+    // Bass-forward EQ curve based on band center frequency
+    float center = sqrtf(f0 * f1);
+    float gain = 1.4f * powf(center / 250.0f, -0.25f);
+    barWeight[b] = clampf(gain, 0.7f, 2.2f);
+    barCenterHz[b] = center;
   }
 }
 
@@ -104,12 +123,13 @@ void setup() {
   matrix.show();
 
   initBarMapping();
-
   Serial.println("Phase 4: FFT spectrum starting");
 }
 
 void loop() {
   static uint32_t lastPrintMs = 0;
+  static uint32_t lastEnergyPrintMs = 0;
+  static uint32_t lastBandPrintMs = 0;
   // ---------- Sample audio ----------
   uint32_t t = micros();
   int32_t sum = 0;
@@ -145,6 +165,20 @@ void loop() {
 
   // Debug: raw ADC stats (rate-limited)
   uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - lastBandPrintMs) >= 10000) {
+    lastBandPrintMs = nowMs;
+    Serial.print("Bands (Hz/bin): ");
+    for (int b = 0; b < BARS; b++) {
+      int cHz = (int)(barCenterHz[b] + 0.5f);
+      Serial.print(cHz);
+      Serial.print("Hz=");
+      Serial.print(barBinStart[b]);
+      Serial.print("-");
+      Serial.print(barBinEnd[b]);
+      if (b < BARS - 1) Serial.print(", ");
+    }
+    Serial.println();
+  }
   if ((uint32_t)(nowMs - lastPrintMs) >= 1000) {
     lastPrintMs = nowMs;
     float vMin = (float)minRaw * (3.3f / 4095.0f);
@@ -185,10 +219,14 @@ void loop() {
     double acc = 0.0;
     int count = 0;
     for (int k = b0; k <= b1; k++) {
-      acc += vReal[k];
+      double v = vReal[k];
+      acc += v * v;
       count++;
     }
-    double mag = (count > 0) ? (acc / (double)count) : 0.0;
+    double mag = (count > 0) ? sqrt(acc / (double)count) : 0.0;
+    if (count > 0) {
+      mag *= sqrt((double)count); // compensate for narrower low-frequency bands
+    }
     mag *= (double)barWeight[b];
 
     // Noise gate (fixed floor)
@@ -203,9 +241,9 @@ void loop() {
   }
   // Fast attack, slow release
   if (peak > peakSmooth) {
-    peakSmooth = peakSmooth * 0.80f + peak * 0.20f;
+    peakSmooth = peakSmooth * 0.70f + peak * 0.30f;
   } else {
-    peakSmooth = peakSmooth * 0.95f + peak * 0.05f;
+    peakSmooth = peakSmooth * 0.98f + peak * 0.02f;
   }
   // Keep AGC denominator from collapsing on sustained quiet audio
   if (peakSmooth < MIN_PEAK) peakSmooth = MIN_PEAK;
@@ -241,6 +279,51 @@ void loop() {
     }
   }
 
+  if ((uint32_t)(nowMs - lastEnergyPrintMs) >= 1000) {
+    lastEnergyPrintMs = nowMs;
+    float lowSum = 0.0f;
+    float midSum = 0.0f;
+    float highSum = 0.0f;
+    int topIdx[3] = {-1, -1, -1};
+    float topVal[3] = {0.0f, 0.0f, 0.0f};
+
+    for (int b = 0; b < BARS; b++) {
+      float val = barLevel[b];
+      float hz = barCenterHz[b];
+      if (hz < 250.0f) lowSum += val;
+      else if (hz < 2000.0f) midSum += val;
+      else highSum += val;
+
+      if (val > topVal[0]) {
+        topVal[2] = topVal[1]; topIdx[2] = topIdx[1];
+        topVal[1] = topVal[0]; topIdx[1] = topIdx[0];
+        topVal[0] = val;       topIdx[0] = b;
+      } else if (val > topVal[1]) {
+        topVal[2] = topVal[1]; topIdx[2] = topIdx[1];
+        topVal[1] = val;       topIdx[1] = b;
+      } else if (val > topVal[2]) {
+        topVal[2] = val;       topIdx[2] = b;
+      }
+    }
+
+    Serial.print("Energy L/M/H=");
+    Serial.print((int)(lowSum + 0.5f));
+    Serial.print("/");
+    Serial.print((int)(midSum + 0.5f));
+    Serial.print("/");
+    Serial.print((int)(highSum + 0.5f));
+    Serial.print(" | Top: ");
+    for (int i = 0; i < 3; i++) {
+      if (topIdx[i] >= 0) {
+        Serial.print((int)(barCenterHz[topIdx[i]] + 0.5f));
+        Serial.print("Hz:");
+        Serial.print((int)(topVal[i] + 0.5f));
+        if (i < 2) Serial.print(", ");
+      }
+    }
+    Serial.println();
+  }
+
   
 
   // ---------- Draw ----------
@@ -250,7 +333,7 @@ void loop() {
     int h = (int)(barLevel[b] + 0.5f);
     if (h <= 0) continue;
 
-    int x = b * 2;
+    int x = FLIP_X ? (BARS - 1 - b) * 2 : b * 2;
 
     int y = 0;
 
