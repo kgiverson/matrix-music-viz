@@ -22,7 +22,7 @@ Adafruit_Protomatter matrix(
 constexpr int AUDIO_PIN = A1;
 
 constexpr uint16_t SAMPLES = 256;           // power of 2
-constexpr float SAMPLE_RATE = 10000.0f;     // Hz (target)
+constexpr float SAMPLE_RATE = 8000.0f;      // Hz (target)
 constexpr uint32_t SAMPLE_PERIOD_US = (uint32_t)(1000000.0f / SAMPLE_RATE);
 
 double vReal[SAMPLES];
@@ -38,7 +38,9 @@ constexpr float HEIGHT_GAIN = 3.5f;          // overall bar height gain
 constexpr int SILENCE_P2P_ON = 40;           // enter silence below this p2p
 constexpr int SILENCE_P2P_OFF = 70;          // exit silence above this p2p
 constexpr float P2P_FULLSCALE = 500.0f;      // p2p counts considered "loud"
-constexpr float LOG_SKEW = 1.6f;             // >1 favors more low-frequency bars
+constexpr float LOG_SKEW = 2.0f;             // >1 favors more low-frequency bars
+constexpr float NOISE_FLOOR = 4.0f;          // FFT magnitude floor to suppress idle noise
+constexpr float MIN_PEAK = 8.0f;             // AGC lower bound to avoid blow-up
 
 int barBinStart[BARS];
 int barBinEnd[BARS];
@@ -48,7 +50,6 @@ float barMagSmooth[BARS] = {0.0f};
 // smoothing state
 float barLevel[BARS] = {0};     // smoothed 0..32
 float peakSmooth = 60.0f;       // running peak for AGC
-float noiseFloor = 0.3f;        // dynamic noise gate baseline (auto-updated)
 
 // simple helper: clamp
 static inline float clampf(float x, float a, float b) {
@@ -77,11 +78,11 @@ static void initBarMapping() {
     barBinEnd[b] = b1;
     prevEnd = b1;
 
-    // Mid emphasis so the center bands feel more natural
+    // Bass boost + treble trim to balance energy across the spectrum
     float t = (float)b / (float)(BARS - 1);   // 0 = bass, 1 = treble
-    float mid = 1.0f - fabsf(t - 0.5f) * 2.0f;
-    if (mid < 0.0f) mid = 0.0f;
-    barWeight[b] = 0.7f + 0.7f * mid + 0.3f * (1.0f - t); // mids + mild bass
+    float bassBoost = 1.2f + 1.8f * (1.0f - t) * (1.0f - t);
+    float trebleTrim = 1.0f - 0.4f * t;
+    barWeight[b] = bassBoost * trebleTrim;
   }
 }
 
@@ -144,13 +145,13 @@ void loop() {
 
   // Debug: raw ADC stats (rate-limited)
   uint32_t nowMs = millis();
-  if ((uint32_t)(nowMs - lastPrintMs) >= 500) {
+  if ((uint32_t)(nowMs - lastPrintMs) >= 1000) {
     lastPrintMs = nowMs;
     float vMin = (float)minRaw * (3.3f / 4095.0f);
     float vMax = (float)maxRaw * (3.3f / 4095.0f);
     float vAvg = (float)mean * (3.3f / 4095.0f);
     Serial.print("min=");
-    Serial.print(SAMPLES);
+    Serial.print(minRaw);
     Serial.print(" max=");
     Serial.print(maxRaw);
     Serial.print(" p2p=");
@@ -176,7 +177,6 @@ void loop() {
   float barMag[BARS];
   float peak = 1.0f;
   float denom = 1.0f;
-  float lowSum = 0.0f;
 
   for (int b = 0; b < BARS; b++) {
     int b0 = barBinStart[b];
@@ -191,11 +191,8 @@ void loop() {
     double mag = (count > 0) ? (acc / (double)count) : 0.0;
     mag *= (double)barWeight[b];
 
-    // Track low-energy average for adaptive noise floor
-    lowSum += (float)mag;
-
-    // Noise gate (auto-adjusts based on low-level energy)
-    if (mag < noiseFloor) mag = 0.0;
+    // Noise gate (fixed floor)
+    if (mag < NOISE_FLOOR) mag = 0.0;
 
     // Use raw magnitude for more contrast between bands
     float m = (float)mag;
@@ -204,27 +201,19 @@ void loop() {
     if (m > peak) peak = m;
 
   }
-  // Update adaptive noise floor from low-energy average
-  float lowAvg = lowSum / (float)BARS;
-  float targetNoise = lowAvg * 0.45f; // raise gate for quieter songs
-  noiseFloor = noiseFloor * 0.98f + targetNoise * 0.02f;
-  if (noiseFloor < 0.8f) noiseFloor = 0.8f;
-
   // Fast attack, slow release
   if (peak > peakSmooth) {
     peakSmooth = peakSmooth * 0.80f + peak * 0.20f;
   } else {
-    peakSmooth = peakSmooth * 0.80f + peak * 0.20f;
+    peakSmooth = peakSmooth * 0.95f + peak * 0.05f;
   }
   // Keep AGC denominator from collapsing on sustained quiet audio
-  float minPeak = lowAvg * 1.2f;
-  if (minPeak < 2.0f) minPeak = 2.0f;
-  if (peakSmooth < minPeak) peakSmooth = minPeak;
+  if (peakSmooth < MIN_PEAK) peakSmooth = MIN_PEAK;
   denom = (peakSmooth < 1.0f) ? 1.0f : peakSmooth;
 
   // 2) Second pass: scale to full height using the peak
-  float levelGain = clampf((float)p2p / P2P_FULLSCALE, 0.20f, 1.0f);
-  levelGain = powf(levelGain, 1.3f); // reduce low-level spikes
+  float levelGain = clampf((float)(p2p - SILENCE_P2P_ON) / (P2P_FULLSCALE - SILENCE_P2P_ON), 0.20f, 1.0f);
+  levelGain = powf(levelGain, 1.2f); // keep quiet songs smaller, but visible
   for (int b = 0; b < BARS; b++) {
     float m = barMag[b];
     float prevMag = barMagSmooth[b];
