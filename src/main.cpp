@@ -31,9 +31,14 @@ double vImag[SAMPLES];
 arduinoFFT FFT(vReal, vImag, SAMPLES, SAMPLE_RATE);
 
 // 32 bars across 64px (2px each), max height 32
+// Tuning snapshot: 12 kHz sample rate, 40-6 kHz display, low-band split at 250 Hz (8 bars),
+// dynamic noise floor + high-band gating, per-band attack/decay smoothing.
+#define DEBUG_LOGS 0
 constexpr int BARS = 32;
 constexpr float FREQ_MIN = 40.0f;           // Hz (low end of display)
 constexpr float FREQ_MAX = 6000.0f;         // Hz (high end of display)
+constexpr float LOW_BAND_MAX = 200.0f;      // Hz (end of low-band section)
+constexpr int LOW_BAR_COUNT = 5;            // number of bars reserved for low band
 constexpr float HEIGHT_GAIN = 10.0f;         // overall bar height gain
 constexpr int SILENCE_P2P_ON = 70;           // enter silence below this p2p
 constexpr int SILENCE_P2P_OFF = 110;         // exit silence above this p2p
@@ -42,6 +47,8 @@ constexpr float HI_NOISE_FLOOR = 0.08f;      // extra gate for high bands
 constexpr float HI_BAND_HZ = 4000.0f;        // start of high-band gating
 constexpr float DECAY_RATE = 0.88f;          // per-band decay (closer to 1 = slower)
 constexpr float ATTACK_RATE = 0.75f;         // per-band attack smoothing
+constexpr float LOW_SMOOTH = 0.55f;          // extra smoothing for low bands
+constexpr float LOW_SMOOTH_HZ = 250.0f;      // max frequency for low-band smoothing
 constexpr bool FLIP_X = true;               // set true if display is mirrored
 
 int barBinStart[BARS];
@@ -63,18 +70,29 @@ static inline float clampf(float x, float a, float b) {
 static void initBarMapping() {
   float nyquist = SAMPLE_RATE * 0.5f;
   float fMin = (FREQ_MIN < 1.0f) ? 1.0f : FREQ_MIN;
+  float fSplit = (LOW_BAND_MAX < fMin) ? fMin : LOW_BAND_MAX;
   float fMax = (FREQ_MAX > nyquist) ? nyquist : FREQ_MAX;
   int binMax = (SAMPLES / 2) - 1;
 
-  float logStart = log10f(fMin);
+  float logStart = log10f(fSplit);
   float logEnd = log10f(fMax);
   float logSpan = logEnd - logStart;
 
   for (int b = 0; b < BARS; b++) {
-    float frac0 = (float)b / (float)BARS;
-    float frac1 = (float)(b + 1) / (float)BARS;
-    float f0 = powf(10.0f, logStart + logSpan * frac0);
-    float f1 = powf(10.0f, logStart + logSpan * frac1);
+    float f0;
+    float f1;
+    if (b < LOW_BAR_COUNT) {
+      float frac0 = (float)b / (float)LOW_BAR_COUNT;
+      float frac1 = (float)(b + 1) / (float)LOW_BAR_COUNT;
+      f0 = fMin + (fSplit - fMin) * frac0;
+      f1 = fMin + (fSplit - fMin) * frac1;
+    } else {
+      int hiBars = BARS - LOW_BAR_COUNT;
+      float frac0 = (float)(b - LOW_BAR_COUNT) / (float)hiBars;
+      float frac1 = (float)(b - LOW_BAR_COUNT + 1) / (float)hiBars;
+      f0 = powf(10.0f, logStart + logSpan * frac0);
+      f1 = powf(10.0f, logStart + logSpan * frac1);
+    }
 
     int b0 = (int)ceilf(f0 * (float)SAMPLES / SAMPLE_RATE);
     int b1 = (int)floorf(f1 * (float)SAMPLES / SAMPLE_RATE);
@@ -159,7 +177,7 @@ void loop() {
 
   // Debug: raw ADC stats (rate-limited)
   uint32_t nowMs = millis();
-  if ((uint32_t)(nowMs - lastBandPrintMs) >= 10000) {
+  if (DEBUG_LOGS && (uint32_t)(nowMs - lastBandPrintMs) >= 10000) {
     lastBandPrintMs = nowMs;
     Serial.print("Bands (Hz/bin): ");
     for (int b = 0; b < BARS; b++) {
@@ -173,7 +191,7 @@ void loop() {
     }
     Serial.println();
   }
-  if ((uint32_t)(nowMs - lastPrintMs) >= 1000) {
+  if (DEBUG_LOGS && (uint32_t)(nowMs - lastPrintMs) >= 1000) {
     lastPrintMs = nowMs;
     float vMin = (float)minRaw * (3.3f / 4095.0f);
     float vMax = (float)maxRaw * (3.3f / 4095.0f);
@@ -251,17 +269,23 @@ void loop() {
     float m = barMag[b];
     float target = m * HEIGHT_GAIN * loudness;
     float prev = barLevel[b];
+    float attack = ATTACK_RATE;
+    float decay = DECAY_RATE;
+    if (barCenterHz[b] <= LOW_SMOOTH_HZ) {
+      attack *= LOW_SMOOTH;
+      decay = 1.0f - (1.0f - decay) * LOW_SMOOTH;
+    }
     if (target > prev) {
-      barLevel[b] = prev * (1.0f - ATTACK_RATE) + target * ATTACK_RATE;
+      barLevel[b] = prev * (1.0f - attack) + target * attack;
     } else {
-      barLevel[b] = prev * DECAY_RATE;
+      barLevel[b] = prev * decay;
     }
     barLevel[b] = clampf(barLevel[b], 0.0f, 32.0f);
     float height = barLevel[b];
     height = clampf(height, 0.0f, 32.0f);
   }
 
-  if ((uint32_t)(nowMs - lastEnergyPrintMs) >= 1000) {
+  if (DEBUG_LOGS && (uint32_t)(nowMs - lastEnergyPrintMs) >= 1000) {
     lastEnergyPrintMs = nowMs;
     float maxBar = 0.0f;
     for (int b = 0; b < BARS; b++) {

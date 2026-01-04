@@ -43,6 +43,13 @@
 - Treble side shows hiss after removing the 0.1 uF cap; 10 nF helped but not fully.
 - Right-side activity depends heavily on `FREQ_MAX` and hardware filtering.
 
+## Current status (good tuning checkpoint)
+- Hybrid band mapping: 8 low bands (40–250 Hz linear) + log bands to 6 kHz.
+- Sample rate set to 12 kHz.
+- High-band noise gated; dynamic noise floor enabled.
+- Display orientation corrected via `FLIP_X`.
+- Debug logs now disabled via `DEBUG_LOGS 0` in `src/main.cpp`.
+
 ## Next tuning ideas
 - Increase high-band gating or smoothing (software).
 - Adjust silence thresholds and dynamic noise multiplier.
