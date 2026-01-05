@@ -2,6 +2,7 @@
 #include <Adafruit_Protomatter.h>
 #include <arduinoFFT.h>
 #include <new>
+#include <FlashStorage_SAMD.h>
 
 // ---------------- Matrix (known-good) ----------------
 uint8_t rgbPins[]  = {7, 8, 9, 10, 11, 12};
@@ -67,6 +68,7 @@ enum VisStyle {
 
 enum Palette {
   PALETTE_CLASSIC,
+  PALETTE_BAR_GRADIENT,
   PALETTE_CLASSIC_WARM,
   PALETTE_CLASSIC_COOL,
   PALETTE_CLASSIC_PUNCH,
@@ -77,12 +79,13 @@ enum Palette {
 constexpr VisStyle VIS_STYLE_DEFAULT = VIS_SOLID;
 constexpr Palette PALETTE_DEFAULT = PALETTE_CLASSIC;
 constexpr int VIS_STYLE_COUNT = 4;
-constexpr int PALETTE_COUNT = 6;
+constexpr int PALETTE_COUNT = 7;
 constexpr float TRAIL_DECAY = 0.995f;         // closer to 1.0 = longer trail
 constexpr int PEAK_FALL = 1;                 // pixels per fall step
-constexpr uint32_t PEAK_HOLD_MS = 140;        // hold time at peak before falling
-constexpr uint32_t PEAK_FALL_MS = 65;         // fall interval
+constexpr uint32_t PEAK_HOLD_MS = 240;        // hold time at peak before falling
+constexpr uint32_t PEAK_FALL_MS = 75;         // fall interval
 constexpr uint32_t OVERLAY_MS = 1500;         // show mode text after changes
+constexpr uint8_t SETTINGS_VERSION = 1;
 
 int barBinStart[BARS];
 int barBinEnd[BARS];
@@ -98,6 +101,14 @@ VisStyle visStyle = VIS_STYLE_DEFAULT;
 Palette paletteMode = PALETTE_DEFAULT;
 uint32_t overlayUntilMs = 0;
 
+struct Settings {
+  uint8_t version;
+  uint8_t visStyle;
+  uint8_t palette;
+};
+
+FlashStorage(settings_store, Settings);
+
 // smoothing state
 float barLevel[BARS] = {0};     // smoothed 0..32
 
@@ -106,6 +117,32 @@ static inline float clampf(float x, float a, float b) {
   if (x < a) return a;
   if (x > b) return b;
   return x;
+}
+
+static inline int topYForHeight(int h, bool mirror) {
+  return mirror ? (32 - h) / 2 : 0;
+}
+
+static void loadSettings() {
+  Settings s;
+  settings_store.read(s);
+  if (s.version != SETTINGS_VERSION) {
+    return;
+  }
+  if (s.visStyle < VIS_STYLE_COUNT) {
+    visStyle = (VisStyle)s.visStyle;
+  }
+  if (s.palette < PALETTE_COUNT) {
+    paletteMode = (Palette)s.palette;
+  }
+}
+
+static void saveSettings() {
+  Settings s;
+  s.version = SETTINGS_VERSION;
+  s.visStyle = (uint8_t)visStyle;
+  s.palette = (uint8_t)paletteMode;
+  settings_store.write(s);
 }
 
 static inline uint8_t lerp8(uint8_t a, uint8_t b, float t) {
@@ -125,6 +162,7 @@ static const char *visLabel(VisStyle style) {
 static const char *paletteLabel(Palette pal) {
   switch (pal) {
     case PALETTE_CLASSIC: return "CL";
+    case PALETTE_BAR_GRADIENT: return "BG";
     case PALETTE_CLASSIC_WARM: return "CW";
     case PALETTE_CLASSIC_COOL: return "CC";
     case PALETTE_CLASSIC_PUNCH: return "CP";
@@ -236,6 +274,24 @@ static uint16_t paletteColorScaled(uint8_t h, float scale) {
         r = 255; g = lerp8(40, 0, u); b = 0;
       }
       break;
+    case PALETTE_BAR_GRADIENT:
+      if (t < 0.2f) {
+        float u = t / 0.2f;
+        r = lerp8(30, 0, u); g = lerp8(0, 40, u); b = 255;
+      } else if (t < 0.4f) {
+        float u = (t - 0.2f) / 0.2f;
+        r = 0; g = lerp8(40, 180, u); b = 255;
+      } else if (t < 0.6f) {
+        float u = (t - 0.4f) / 0.2f;
+        r = 0; g = lerp8(180, 255, u); b = lerp8(255, 0, u);
+      } else if (t < 0.8f) {
+        float u = (t - 0.6f) / 0.2f;
+        r = lerp8(0, 255, u); g = 255; b = 0;
+      } else {
+        float u = (t - 0.8f) / 0.2f;
+        r = 255; g = lerp8(255, 0, u); b = 0;
+      }
+      break;
   }
   r = (uint8_t)clampf(r * scale, 0.0f, 255.0f);
   g = (uint8_t)clampf(g * scale, 0.0f, 255.0f);
@@ -245,6 +301,22 @@ static uint16_t paletteColorScaled(uint8_t h, float scale) {
 
 static uint16_t paletteColor(uint8_t h) {
   return paletteColorScaled(h, 1.0f);
+}
+
+static inline uint8_t heightFromRow(int y, bool mirror) {
+  float t = 0.0f;
+  if (mirror && paletteMode == PALETTE_BAR_GRADIENT) {
+    float center = 15.5f;
+    float dist = fabsf((float)y - center);
+    t = dist / center;
+  } else {
+    t = (float)y / 31.0f;
+  }
+  return (uint8_t)clampf(t * 32.0f, 0.0f, 32.0f);
+}
+
+static uint16_t paletteColorForRow(int y, float scale, bool mirror) {
+  return paletteColorScaled(heightFromRow(y, mirror), scale);
 }
 static void initBarMapping(float rateHz) {
   float nyquist = rateHz * 0.5f;
@@ -297,6 +369,7 @@ void setup() {
   analogReadResolution(12);
   pinMode(BUTTON_UP_PIN, INPUT_PULLUP);
   pinMode(BUTTON_DOWN_PIN, INPUT_PULLUP);
+  loadSettings();
 
   ProtomatterStatus status = matrix.begin();
   Serial.print("matrix.begin status=");
@@ -344,11 +417,13 @@ void loop() {
     if (up && !lastUp && (uint32_t)(nowMs - lastButtonMs) >= BUTTON_DEBOUNCE_MS) {
       paletteMode = (Palette)((paletteMode + 1) % PALETTE_COUNT);
       overlayUntilMs = nowMs + OVERLAY_MS;
+      saveSettings();
       lastButtonMs = nowMs;
     }
     if (down && !lastDown && (uint32_t)(nowMs - lastButtonMs) >= BUTTON_DEBOUNCE_MS) {
       visStyle = (VisStyle)((visStyle + 1) % VIS_STYLE_COUNT);
       overlayUntilMs = nowMs + OVERLAY_MS;
+      saveSettings();
       lastButtonMs = nowMs;
     }
     lastUp = up;
@@ -589,7 +664,8 @@ void loop() {
     int x = FLIP_X ? (BARS - 1 - b) * 2 : b * 2;
 
     int hh = (h > 32) ? 32 : h;
-    int y = (visStyle == VIS_MIRROR) ? (32 - hh) / 2 : 0;
+    bool mirror = (visStyle == VIS_MIRROR);
+    int y = topYForHeight(hh, mirror);
 
     if (visStyle == VIS_TRAIL) {
       float prev = trailLevel[b] * TRAIL_DECAY;
@@ -597,24 +673,63 @@ void loop() {
       trailLevel[b] = (target > prev) ? target : prev;
       int th = (int)(trailLevel[b] + 0.5f);
       if (th > hh) {
-        int by = (visStyle == VIS_MIRROR) ? (32 - hh) / 2 : 0;
-        int tailY = by + hh;
         int tailH = th - hh;
-        for (int i = 0; i < tailH; i++) {
-          float frac = (tailH > 1) ? (float)i / (float)(tailH - 1) : 0.0f;
-          float scale = (frac < 0.25f) ? 0.75f
-                      : (frac < 0.50f) ? 0.50f
-                      : (frac < 0.75f) ? 0.25f
-                      : 0.10f;
-          uint16_t trailColor = paletteColorScaled((uint8_t)clampf((float)th, 0.0f, 32.0f), scale);
-          matrix.fillRect(x, tailY + i, 2, 1, trailColor);
+        int baseBar = topYForHeight(hh, mirror);
+        if (mirror) {
+          for (int i = 0; i < tailH; i++) {
+            float frac = (tailH > 1) ? (float)i / (float)(tailH - 1) : 0.0f;
+            float scale = (frac < 0.25f) ? 0.75f
+                        : (frac < 0.50f) ? 0.50f
+                        : (frac < 0.75f) ? 0.25f
+                        : 0.10f;
+            int topRow = baseBar - 1 - i;
+            int bottomRow = baseBar + hh + i;
+            if (topRow >= 0) {
+              uint16_t trailColor = (paletteMode == PALETTE_BAR_GRADIENT)
+                                      ? paletteColorForRow(topRow, scale, mirror)
+                                      : paletteColorScaled((uint8_t)clampf((float)th, 0.0f, 32.0f), scale);
+              matrix.fillRect(x, topRow, 2, 1, trailColor);
+            }
+            if (bottomRow < 32) {
+              uint16_t trailColor = (paletteMode == PALETTE_BAR_GRADIENT)
+                                      ? paletteColorForRow(bottomRow, scale, mirror)
+                                      : paletteColorScaled((uint8_t)clampf((float)th, 0.0f, 32.0f), scale);
+              matrix.fillRect(x, bottomRow, 2, 1, trailColor);
+            }
+          }
+        } else {
+          int tailY = baseBar + hh;
+          for (int i = 0; i < tailH; i++) {
+            float frac = (tailH > 1) ? (float)i / (float)(tailH - 1) : 0.0f;
+            float scale = (frac < 0.25f) ? 0.75f
+                        : (frac < 0.50f) ? 0.50f
+                        : (frac < 0.75f) ? 0.25f
+                        : 0.10f;
+            int row = tailY + i;
+            if (row < 32) {
+              uint16_t trailColor = (paletteMode == PALETTE_BAR_GRADIENT)
+                                      ? paletteColorForRow(row, scale, mirror)
+                                      : paletteColorScaled((uint8_t)clampf((float)th, 0.0f, 32.0f), scale);
+              matrix.fillRect(x, row, 2, 1, trailColor);
+            }
+          }
         }
       }
     }
 
     if (hh > 0) {
-      uint16_t color = paletteColor((uint8_t)hh);
-      matrix.fillRect(x, y, 2, hh, color);
+      if (paletteMode == PALETTE_BAR_GRADIENT) {
+        for (int i = 0; i < hh; i++) {
+          int row = y + i;
+          if (row >= 0 && row < 32) {
+            uint16_t color = paletteColorForRow(row, 1.0f, mirror);
+            matrix.fillRect(x, row, 2, 1, color);
+          }
+        }
+      } else {
+        uint16_t color = paletteColor((uint8_t)hh);
+        matrix.fillRect(x, y, 2, hh, color);
+      }
     }
 
     if (visStyle == VIS_PEAK_HOLD) {
@@ -634,8 +749,10 @@ void loop() {
       }
       int ph = (int)(peakLevel[b] + 0.5f);
       if (ph > 0) {
-        int py = (visStyle == VIS_MIRROR) ? ((32 - ph) / 2 + ph - 1) : (ph - 1);
-        uint16_t peakColor = paletteColorScaled((uint8_t)clampf((float)ph, 0.0f, 32.0f), 0.35f);
+        int py = mirror ? (topYForHeight(ph, true) + ph - 1) : (ph - 1);
+        uint16_t peakColor = (paletteMode == PALETTE_BAR_GRADIENT)
+                               ? paletteColorForRow(py, 0.35f, mirror)
+                               : paletteColorScaled((uint8_t)clampf((float)ph, 0.0f, 32.0f), 0.35f);
         matrix.drawPixel(x, py, peakColor);
         matrix.drawPixel(x + 1, py, peakColor);
       }

@@ -33,6 +33,8 @@
 - `HI_NOISE_FLOOR = 0.08f`, `HI_BAND_HZ = 4000.0f`
 - `ATTACK_RATE = 0.75f`, `DECAY_RATE = 0.88f`
 - `FLIP_X = true`
+- Palette/style selection is persisted in flash via `FlashStorage`.
+- `PALETTE_BAR_GRADIENT` draws bars as a vertical blue-to-red gradient (blue at bottom, red at top), respecting the current display orientation.
 
 ## Debug output enabled
 - Per-second ADC stats: min/max/p2p/avg with voltage conversion.
