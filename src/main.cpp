@@ -277,7 +277,7 @@ static uint16_t paletteColorScaled(uint8_t h, float scale) {
     case PALETTE_BAR_GRADIENT:
       if (t < 0.2f) {
         float u = t / 0.2f;
-        r = lerp8(30, 0, u); g = lerp8(0, 40, u); b = 255;
+        r = 0; g = lerp8(0, 40, u); b = lerp8(60, 255, u);
       } else if (t < 0.4f) {
         float u = (t - 0.2f) / 0.2f;
         r = 0; g = lerp8(40, 180, u); b = 255;
