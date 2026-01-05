@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Adafruit_Protomatter.h>
 #include <arduinoFFT.h>
+#include <new>
 
 // ---------------- Matrix (known-good) ----------------
 uint8_t rgbPins[]  = {7, 8, 9, 10, 11, 12};
@@ -28,7 +29,8 @@ constexpr uint32_t SAMPLE_PERIOD_US = (uint32_t)(1000000.0f / SAMPLE_RATE);
 double vReal[SAMPLES];
 double vImag[SAMPLES];
 
-arduinoFFT FFT(vReal, vImag, SAMPLES, SAMPLE_RATE);
+alignas(arduinoFFT) static uint8_t fftStorage[sizeof(arduinoFFT)];
+arduinoFFT *FFT = nullptr;
 
 // 32 bars across 64px (2px each), max height 32
 // Tuning snapshot: 12 kHz sample rate, 40-6 kHz display, low-band split at 250 Hz (8 bars),
@@ -50,12 +52,51 @@ constexpr float ATTACK_RATE = 0.75f;         // per-band attack smoothing
 constexpr float LOW_SMOOTH = 0.55f;          // extra smoothing for low bands
 constexpr float LOW_SMOOTH_HZ = 250.0f;      // max frequency for low-band smoothing
 constexpr bool FLIP_X = true;               // set true if display is mirrored
+constexpr bool ORIENT_TEST = false;          // draw static pattern to verify panel mapping
+constexpr float LOW_BAND_FLOOR = 0.12f;      // minimum low-band magnitude (pre-gain)
+constexpr int BUTTON_UP_PIN = 2;
+constexpr int BUTTON_DOWN_PIN = 3;
+constexpr uint32_t BUTTON_DEBOUNCE_MS = 180;
+
+enum VisStyle {
+  VIS_SOLID,
+  VIS_PEAK_HOLD,
+  VIS_TRAIL,
+  VIS_MIRROR
+};
+
+enum Palette {
+  PALETTE_CLASSIC,
+  PALETTE_CLASSIC_WARM,
+  PALETTE_CLASSIC_COOL,
+  PALETTE_CLASSIC_PUNCH,
+  PALETTE_SUNSET,
+  PALETTE_SPECTRUM
+};
+
+constexpr VisStyle VIS_STYLE_DEFAULT = VIS_SOLID;
+constexpr Palette PALETTE_DEFAULT = PALETTE_CLASSIC;
+constexpr int VIS_STYLE_COUNT = 4;
+constexpr int PALETTE_COUNT = 6;
+constexpr float TRAIL_DECAY = 0.995f;         // closer to 1.0 = longer trail
+constexpr int PEAK_FALL = 1;                 // pixels per fall step
+constexpr uint32_t PEAK_HOLD_MS = 140;        // hold time at peak before falling
+constexpr uint32_t PEAK_FALL_MS = 65;         // fall interval
+constexpr uint32_t OVERLAY_MS = 1500;         // show mode text after changes
 
 int barBinStart[BARS];
 int barBinEnd[BARS];
 float barWeight[BARS];
 float barCenterHz[BARS];
 float hiSmooth[BARS] = {0.0f};
+float sampleRateHz = SAMPLE_RATE;
+float peakLevel[BARS] = {0.0f};
+float trailLevel[BARS] = {0.0f};
+uint32_t peakHoldUntil[BARS] = {0};
+uint32_t peakLastFallMs[BARS] = {0};
+VisStyle visStyle = VIS_STYLE_DEFAULT;
+Palette paletteMode = PALETTE_DEFAULT;
+uint32_t overlayUntilMs = 0;
 
 // smoothing state
 float barLevel[BARS] = {0};     // smoothed 0..32
@@ -67,8 +108,146 @@ static inline float clampf(float x, float a, float b) {
   return x;
 }
 
-static void initBarMapping() {
-  float nyquist = SAMPLE_RATE * 0.5f;
+static inline uint8_t lerp8(uint8_t a, uint8_t b, float t) {
+  return (uint8_t)clampf(a + (b - a) * t, 0.0f, 255.0f);
+}
+
+static const char *visLabel(VisStyle style) {
+  switch (style) {
+    case VIS_SOLID: return "SO";
+    case VIS_PEAK_HOLD: return "PK";
+    case VIS_TRAIL: return "TR";
+    case VIS_MIRROR: return "MR";
+  }
+  return "UNK";
+}
+
+static const char *paletteLabel(Palette pal) {
+  switch (pal) {
+    case PALETTE_CLASSIC: return "CL";
+    case PALETTE_CLASSIC_WARM: return "CW";
+    case PALETTE_CLASSIC_COOL: return "CC";
+    case PALETTE_CLASSIC_PUNCH: return "CP";
+    case PALETTE_SUNSET: return "SU";
+    case PALETTE_SPECTRUM: return "SP";
+  }
+  return "UK";
+}
+
+static uint16_t paletteColorScaled(uint8_t h, float scale) {
+  float t = clampf((float)h / 32.0f, 0.0f, 1.0f);
+  uint8_t r = 0, g = 0, b = 0;
+  switch (paletteMode) {
+    case PALETTE_CLASSIC:
+      if (t < 0.2f) {
+        float u = t / 0.2f;
+        r = 0; g = lerp8(0, 160, u); b = 255;
+      } else if (t < 0.4f) {
+        float u = (t - 0.2f) / 0.2f;
+        r = 0; g = lerp8(160, 255, u); b = lerp8(255, 0, u);
+      } else if (t < 0.6f) {
+        float u = (t - 0.4f) / 0.2f;
+        r = lerp8(0, 255, u); g = 255; b = 0;
+      } else if (t < 0.8f) {
+        float u = (t - 0.6f) / 0.2f;
+        r = 255; g = lerp8(255, 140, u); b = 0;
+      } else {
+        float u = (t - 0.8f) / 0.2f;
+        r = 255; g = lerp8(140, 0, u); b = 0;
+      }
+      break;
+    case PALETTE_CLASSIC_WARM:
+      if (t < 0.25f) {
+        float u = t / 0.25f;
+        r = lerp8(0, 40, u); g = lerp8(0, 120, u); b = 255;
+      } else if (t < 0.5f) {
+        float u = (t - 0.25f) / 0.25f;
+        r = lerp8(40, 255, u); g = lerp8(120, 220, u); b = lerp8(255, 40, u);
+      } else if (t < 0.75f) {
+        float u = (t - 0.5f) / 0.25f;
+        r = 255; g = lerp8(220, 120, u); b = lerp8(40, 0, u);
+      } else {
+        float u = (t - 0.75f) / 0.25f;
+        r = 255; g = lerp8(120, 20, u); b = 0;
+      }
+      break;
+    case PALETTE_CLASSIC_COOL:
+      if (t < 0.3f) {
+        float u = t / 0.3f;
+        r = 0; g = lerp8(20, 160, u); b = lerp8(120, 255, u);
+      } else if (t < 0.6f) {
+        float u = (t - 0.3f) / 0.3f;
+        r = lerp8(0, 80, u); g = lerp8(160, 255, u); b = lerp8(255, 140, u);
+      } else {
+        float u = (t - 0.6f) / 0.4f;
+        r = lerp8(80, 180, u); g = lerp8(255, 60, u); b = lerp8(140, 40, u);
+      }
+      break;
+    case PALETTE_CLASSIC_PUNCH: {
+      float p = powf(t, 0.75f);
+      if (p < 0.2f) {
+        float u = p / 0.2f;
+        r = 0; g = lerp8(0, 120, u); b = 255;
+      } else if (p < 0.4f) {
+        float u = (p - 0.2f) / 0.2f;
+        r = 0; g = lerp8(120, 255, u); b = lerp8(255, 0, u);
+      } else if (p < 0.7f) {
+        float u = (p - 0.4f) / 0.3f;
+        r = lerp8(0, 255, u); g = 255; b = 0;
+      } else {
+        float u = (p - 0.7f) / 0.3f;
+        r = 255; g = lerp8(200, 0, u); b = 0;
+      }
+      break;
+    }
+    case PALETTE_SUNSET:
+      if (t < 0.25f) {
+        float u = t / 0.25f;
+        r = lerp8(10, 120, u); g = lerp8(0, 0, u); b = lerp8(60, 180, u);
+      } else if (t < 0.5f) {
+        float u = (t - 0.25f) / 0.25f;
+        r = lerp8(120, 255, u); g = lerp8(0, 60, u); b = lerp8(180, 120, u);
+      } else if (t < 0.75f) {
+        float u = (t - 0.5f) / 0.25f;
+        r = 255; g = lerp8(60, 120, u); b = lerp8(120, 20, u);
+      } else {
+        float u = (t - 0.75f) / 0.25f;
+        r = 255; g = lerp8(120, 30, u); b = lerp8(20, 0, u);
+      }
+      break;
+    case PALETTE_SPECTRUM:
+      if (t < 0.166f) {
+        float u = t / 0.166f;
+        r = 0; g = lerp8(0, 255, u); b = 255;
+      } else if (t < 0.333f) {
+        float u = (t - 0.166f) / 0.166f;
+        r = 0; g = 255; b = lerp8(255, 0, u);
+      } else if (t < 0.5f) {
+        float u = (t - 0.333f) / 0.166f;
+        r = lerp8(0, 255, u); g = 255; b = 0;
+      } else if (t < 0.666f) {
+        float u = (t - 0.5f) / 0.166f;
+        r = 255; g = lerp8(255, 140, u); b = 0;
+      } else if (t < 0.833f) {
+        float u = (t - 0.666f) / 0.166f;
+        r = 255; g = lerp8(140, 40, u); b = 0;
+      } else {
+        float u = (t - 0.833f) / 0.167f;
+        r = 255; g = lerp8(40, 0, u); b = 0;
+      }
+      break;
+  }
+  r = (uint8_t)clampf(r * scale, 0.0f, 255.0f);
+  g = (uint8_t)clampf(g * scale, 0.0f, 255.0f);
+  b = (uint8_t)clampf(b * scale, 0.0f, 255.0f);
+  return matrix.color565(r, g, b);
+}
+
+static uint16_t paletteColor(uint8_t h) {
+  return paletteColorScaled(h, 1.0f);
+}
+static void initBarMapping(float rateHz) {
+  float nyquist = rateHz * 0.5f;
   float fMin = (FREQ_MIN < 1.0f) ? 1.0f : FREQ_MIN;
   float fSplit = (LOW_BAND_MAX < fMin) ? fMin : LOW_BAND_MAX;
   float fMax = (FREQ_MAX > nyquist) ? nyquist : FREQ_MAX;
@@ -94,8 +273,8 @@ static void initBarMapping() {
       f1 = powf(10.0f, logStart + logSpan * frac1);
     }
 
-    int b0 = (int)ceilf(f0 * (float)SAMPLES / SAMPLE_RATE);
-    int b1 = (int)floorf(f1 * (float)SAMPLES / SAMPLE_RATE);
+    int b0 = (int)ceilf(f0 * (float)SAMPLES / rateHz);
+    int b1 = (int)floorf(f1 * (float)SAMPLES / rateHz);
     if (b0 < 1) b0 = 1;
     if (b1 < b0) b1 = b0;
     if (b1 > binMax) b1 = binMax;
@@ -116,6 +295,8 @@ void setup() {
   while (!Serial && millis() < 2000) delay(10);
 
   analogReadResolution(12);
+  pinMode(BUTTON_UP_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_DOWN_PIN, INPUT_PULLUP);
 
   ProtomatterStatus status = matrix.begin();
   Serial.print("matrix.begin status=");
@@ -127,7 +308,8 @@ void setup() {
   matrix.fillScreen(0);
   matrix.show();
 
-  initBarMapping();
+  FFT = new (fftStorage) arduinoFFT(vReal, vImag, SAMPLES, sampleRateHz);
+  initBarMapping(sampleRateHz);
   Serial.println("Phase 4: FFT spectrum starting");
 }
 
@@ -135,14 +317,49 @@ void loop() {
   static uint32_t lastPrintMs = 0;
   static uint32_t lastEnergyPrintMs = 0;
   static uint32_t lastBandPrintMs = 0;
+  static uint32_t lastRatePrintMs = 0;
+  static uint32_t lastButtonMs = 0;
+  static bool lastUp = false;
+  static bool lastDown = false;
   static float loudness = 0.2f;
   static uint8_t silenceCount = 0;
+
+  if (ORIENT_TEST) {
+    matrix.fillScreen(0);
+    for (int b = 0; b < BARS; b++) {
+      int x = b * 2;
+      int h = (b % 2 == 0) ? 32 : 16;
+      uint16_t color = (b % 2 == 0) ? matrix.color565(0, 180, 40)
+                                    : matrix.color565(180, 40, 0);
+      matrix.fillRect(x, 0, 2, h, color);
+    }
+    matrix.show();
+    delay(200);
+    return;
+  }
+  {
+    bool up = (digitalRead(BUTTON_UP_PIN) == LOW);
+    bool down = (digitalRead(BUTTON_DOWN_PIN) == LOW);
+    uint32_t nowMs = millis();
+    if (up && !lastUp && (uint32_t)(nowMs - lastButtonMs) >= BUTTON_DEBOUNCE_MS) {
+      paletteMode = (Palette)((paletteMode + 1) % PALETTE_COUNT);
+      overlayUntilMs = nowMs + OVERLAY_MS;
+      lastButtonMs = nowMs;
+    }
+    if (down && !lastDown && (uint32_t)(nowMs - lastButtonMs) >= BUTTON_DEBOUNCE_MS) {
+      visStyle = (VisStyle)((visStyle + 1) % VIS_STYLE_COUNT);
+      overlayUntilMs = nowMs + OVERLAY_MS;
+      lastButtonMs = nowMs;
+    }
+    lastUp = up;
+    lastDown = down;
+  }
   // ---------- Sample audio ----------
-  uint32_t t = micros();
   int32_t sum = 0;
   int32_t minRaw = 4095;
   int32_t maxRaw = 0;
 
+  uint32_t sampleStartUs = micros();
   for (uint16_t i = 0; i < SAMPLES; i++) {
     int32_t raw = (int32_t)analogRead(AUDIO_PIN); // 0..4095
     sum += raw;
@@ -151,9 +368,23 @@ void loop() {
     vReal[i] = (double)raw;
     vImag[i] = 0.0;
 
-    uint32_t target = t + SAMPLE_PERIOD_US;
+    uint32_t target = sampleStartUs + ((uint32_t)i + 1) * SAMPLE_PERIOD_US;
     while ((int32_t)(micros() - target) < 0) { /* wait */ }
-    t = target;
+  }
+  uint32_t elapsedUs = micros() - sampleStartUs;
+  if (elapsedUs > 0) {
+    float measured = (SAMPLES * 1000000.0f) / (float)elapsedUs;
+    if (fabsf(measured - sampleRateHz) / sampleRateHz > 0.01f) {
+      sampleRateHz = measured;
+      FFT = new (fftStorage) arduinoFFT(vReal, vImag, SAMPLES, sampleRateHz);
+      initBarMapping(sampleRateHz);
+    }
+    if (DEBUG_LOGS && (uint32_t)(millis() - lastRatePrintMs) >= 5000) {
+      lastRatePrintMs = millis();
+      Serial.print("Measured sample rate: ");
+      Serial.print(sampleRateHz, 1);
+      Serial.println(" Hz");
+    }
   }
 
   // Remove DC offset based on actual measured mean
@@ -214,9 +445,10 @@ void loop() {
   }
 
   // ---------- FFT ----------
-  FFT.Windowing(FFT_WIN_TYP_HAMMING, FFT_FORWARD);
-  FFT.Compute(FFT_FORWARD);
-  FFT.ComplexToMagnitude();
+  if (!FFT) return;
+  FFT->Windowing(FFT_WIN_TYP_HAMMING, FFT_FORWARD);
+  FFT->Compute(FFT_FORWARD);
+  FFT->ComplexToMagnitude();
 
   // ---------- Convert to bar heights ----------
   // 1) First pass: compute magnitudes per bar and find the peak
@@ -251,6 +483,11 @@ void loop() {
       float prev = hiSmooth[b];
       hiSmooth[b] = prev * 0.75f + m * 0.25f;
       m = hiSmooth[b];
+    }
+
+    if (barCenterHz[b] <= LOW_SMOOTH_HZ) {
+      float lowFloor = LOW_BAND_FLOOR * loudness;
+      if (m < lowFloor) m = lowFloor;
     }
 
     barMag[b] = m;
@@ -347,21 +584,76 @@ void loop() {
 
   for (int b = 0; b < BARS; b++) {
     int h = (int)(barLevel[b] + 0.5f);
-    if (h <= 0) continue;
+    if (h <= 0 && visStyle != VIS_TRAIL && visStyle != VIS_PEAK_HOLD) continue;
 
     int x = FLIP_X ? (BARS - 1 - b) * 2 : b * 2;
 
-    int y = 0;
+    int hh = (h > 32) ? 32 : h;
+    int y = (visStyle == VIS_MIRROR) ? (32 - hh) / 2 : 0;
 
-    // Simple color gradient based on height
-    // low: blue-ish, mid: green, high: red
-    uint8_t r = (uint8_t)clampf((h - 16) * 16.0f, 0.0f, 255.0f);
-    uint8_t g = (uint8_t)clampf((h) * 8.0f, 0.0f, 255.0f);
-    uint8_t bl = (uint8_t)clampf(255.0f - h * 8.0f, 0.0f, 255.0f);
+    if (visStyle == VIS_TRAIL) {
+      float prev = trailLevel[b] * TRAIL_DECAY;
+      float target = (float)hh;
+      trailLevel[b] = (target > prev) ? target : prev;
+      int th = (int)(trailLevel[b] + 0.5f);
+      if (th > hh) {
+        int by = (visStyle == VIS_MIRROR) ? (32 - hh) / 2 : 0;
+        int tailY = by + hh;
+        int tailH = th - hh;
+        for (int i = 0; i < tailH; i++) {
+          float frac = (tailH > 1) ? (float)i / (float)(tailH - 1) : 0.0f;
+          float scale = (frac < 0.25f) ? 0.75f
+                      : (frac < 0.50f) ? 0.50f
+                      : (frac < 0.75f) ? 0.25f
+                      : 0.10f;
+          uint16_t trailColor = paletteColorScaled((uint8_t)clampf((float)th, 0.0f, 32.0f), scale);
+          matrix.fillRect(x, tailY + i, 2, 1, trailColor);
+        }
+      }
+    }
 
-    uint16_t color = matrix.color565(r, g, bl);
+    if (hh > 0) {
+      uint16_t color = paletteColor((uint8_t)hh);
+      matrix.fillRect(x, y, 2, hh, color);
+    }
 
-    matrix.fillRect(x, y, 2, h, color);
+    if (visStyle == VIS_PEAK_HOLD) {
+      float prev = peakLevel[b];
+      if (hh > (int)prev) {
+        peakLevel[b] = (float)hh;
+        peakHoldUntil[b] = nowMs + PEAK_HOLD_MS;
+        peakLastFallMs[b] = nowMs;
+      } else if ((int)prev > 0) {
+        if ((int32_t)(nowMs - peakHoldUntil[b]) >= 0 &&
+            (uint32_t)(nowMs - peakLastFallMs[b]) >= PEAK_FALL_MS) {
+          float next = prev - (float)PEAK_FALL;
+          if (next < 0.0f) next = 0.0f;
+          peakLevel[b] = next;
+          peakLastFallMs[b] = nowMs;
+        }
+      }
+      int ph = (int)(peakLevel[b] + 0.5f);
+      if (ph > 0) {
+        int py = (visStyle == VIS_MIRROR) ? ((32 - ph) / 2 + ph - 1) : (ph - 1);
+        uint16_t peakColor = paletteColorScaled((uint8_t)clampf((float)ph, 0.0f, 32.0f), 0.35f);
+        matrix.drawPixel(x, py, peakColor);
+        matrix.drawPixel(x + 1, py, peakColor);
+      }
+    }
+  }
+
+  if ((int32_t)(nowMs - overlayUntilMs) < 0) {
+    uint16_t textColor = matrix.color565(200, 200, 200);
+    uint8_t prevRot = matrix.getRotation();
+    matrix.setRotation(2);
+    matrix.setTextWrap(false);
+    matrix.setTextSize(1);
+    matrix.setTextColor(textColor, 0);
+    matrix.setCursor(0, 0);
+    matrix.print(visLabel(visStyle));
+    matrix.print("/");
+    matrix.print(paletteLabel(paletteMode));
+    matrix.setRotation(prevRot);
   }
 
   matrix.show();

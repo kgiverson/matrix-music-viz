@@ -15,6 +15,7 @@
 ## Display orientation
 - Panel orientation was mirrored relative to code.
 - Added `FLIP_X` flag in `src/main.cpp` to flip left/right; currently `true`.
+- Panel appears rotated 180 degrees; overlay text should be drawn with `setRotation(2)` to read correctly.
 
 ## Current signal processing approach
 - FFT: 256 samples, log-spaced bands, RMS per band, log amplitude mapping.
